@@ -1,3 +1,5 @@
 target/
 .omx/
 .clawd-agents/
+.claw/
+claw-linux-amd64

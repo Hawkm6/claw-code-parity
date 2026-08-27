@@ -18,7 +18,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use api::{
     resolve_startup_auth_source, AnthropicClient, AuthSource, ContentBlockDelta, InputContentBlock,
     InputMessage, MessageRequest, MessageResponse, OutputContentBlock, PromptCache,
-    StreamEvent as ApiStreamEvent, ToolChoice, ToolDefinition, ToolResultContentBlock,
+    ProviderClient, StreamEvent as ApiStreamEvent, ToolChoice, ToolDefinition,
+    ToolResultContentBlock,
 };
 
 use commands::{
@@ -70,6 +71,12 @@ const CLI_OPTION_SUGGESTIONS: &[&str] = &[
     "--dangerously-skip-permissions",
     "--allowedTools",
     "--allowed-tools",
+    "--disallowedTools",
+    "--disallowed-tools",
+    "--system-prompt",
+    "--mcp-config",
+    "--session-id",
+    "--messages",
     "--resume",
     "--print",
     "-p",
@@ -117,8 +124,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             output_format,
             allowed_tools,
             permission_mode,
-        } => LiveCli::new(model, true, allowed_tools, permission_mode)?
+            system_prompt_override,
+            mcp_config_path,
+            session_id_override,
+        } => LiveCli::new(model, true, allowed_tools, permission_mode, system_prompt_override, mcp_config_path, session_id_override)?
             .run_turn_with_output(&prompt, output_format)?,
+        CliAction::RunMessages {
+            messages_path,
+            model,
+            allowed_tools,
+            permission_mode,
+            mcp_config_path,
+        } => run_messages(&messages_path, &model, allowed_tools, permission_mode, mcp_config_path.as_deref())?,
         CliAction::Login => run_login()?,
         CliAction::Logout => run_logout()?,
         CliAction::Init => run_init()?,
@@ -126,7 +143,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             model,
             allowed_tools,
             permission_mode,
-        } => run_repl(model, allowed_tools, permission_mode)?,
+            system_prompt_override,
+            mcp_config_path,
+            session_id_override,
+        } => run_repl(model, allowed_tools, permission_mode, system_prompt_override, mcp_config_path, session_id_override)?,
         CliAction::Help => print_help(),
     }
     Ok(())
@@ -162,6 +182,9 @@ enum CliAction {
         output_format: CliOutputFormat,
         allowed_tools: Option<AllowedToolSet>,
         permission_mode: PermissionMode,
+        system_prompt_override: Option<String>,
+        mcp_config_path: Option<PathBuf>,
+        session_id_override: Option<String>,
     },
     Login,
     Logout,
@@ -170,6 +193,16 @@ enum CliAction {
         model: String,
         allowed_tools: Option<AllowedToolSet>,
         permission_mode: PermissionMode,
+        system_prompt_override: Option<String>,
+        mcp_config_path: Option<PathBuf>,
+        session_id_override: Option<String>,
+    },
+    RunMessages {
+        messages_path: PathBuf,
+        model: String,
+        allowed_tools: Option<AllowedToolSet>,
+        permission_mode: PermissionMode,
+        mcp_config_path: Option<PathBuf>,
     },
     // prompt-mode formatting is only supported for non-interactive runs
     Help,
@@ -179,6 +212,7 @@ enum CliAction {
 enum CliOutputFormat {
     Text,
     Json,
+    StreamJson,
 }
 
 impl CliOutputFormat {
@@ -186,8 +220,9 @@ impl CliOutputFormat {
         match value {
             "text" => Ok(Self::Text),
             "json" => Ok(Self::Json),
+            "stream-json" => Ok(Self::StreamJson),
             other => Err(format!(
-                "unsupported value for --output-format: {other} (expected text or json)"
+                "unsupported value for --output-format: {other} (expected text, json, or stream-json)"
             )),
         }
     }
@@ -201,6 +236,11 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut wants_help = false;
     let mut wants_version = false;
     let mut allowed_tool_values = Vec::new();
+    let mut disallowed_tool_values = Vec::new();
+    let mut system_prompt_override: Option<String> = None;
+    let mut mcp_config_path: Option<PathBuf> = None;
+    let mut session_id_override: Option<String> = None;
+    let mut messages_path: Option<PathBuf> = None;
     let mut rest = Vec::new();
     let mut index = 0;
 
@@ -261,8 +301,14 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     prompt,
                     model: resolve_model_alias(&model).to_string(),
                     output_format,
-                    allowed_tools: normalize_allowed_tools(&allowed_tool_values)?,
+                    allowed_tools: apply_disallowed_tools(
+                        normalize_allowed_tools(&allowed_tool_values)?,
+                        &disallowed_tool_values,
+                    )?,
                     permission_mode,
+                    system_prompt_override: system_prompt_override.clone(),
+                    mcp_config_path: mcp_config_path.clone(),
+                    session_id_override: session_id_override.clone(),
                 });
             }
             "--print" => {
@@ -294,6 +340,65 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 allowed_tool_values.push(flag[16..].to_string());
                 index += 1;
             }
+            "--disallowedTools" | "--disallowed-tools" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value for --disallowedTools".to_string())?;
+                disallowed_tool_values.push(value.clone());
+                index += 2;
+            }
+            flag if flag.starts_with("--disallowedTools=") => {
+                disallowed_tool_values.push(flag[18..].to_string());
+                index += 1;
+            }
+            flag if flag.starts_with("--disallowed-tools=") => {
+                disallowed_tool_values.push(flag[19..].to_string());
+                index += 1;
+            }
+            "--system-prompt" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value for --system-prompt".to_string())?;
+                system_prompt_override = Some(value.clone());
+                index += 2;
+            }
+            flag if flag.starts_with("--system-prompt=") => {
+                system_prompt_override = Some(flag[16..].to_string());
+                index += 1;
+            }
+            "--mcp-config" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value for --mcp-config".to_string())?;
+                mcp_config_path = Some(PathBuf::from(value));
+                index += 2;
+            }
+            flag if flag.starts_with("--mcp-config=") => {
+                mcp_config_path = Some(PathBuf::from(&flag[13..]));
+                index += 1;
+            }
+            "--session-id" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value for --session-id".to_string())?;
+                session_id_override = Some(value.clone());
+                index += 2;
+            }
+            flag if flag.starts_with("--session-id=") => {
+                session_id_override = Some(flag[13..].to_string());
+                index += 1;
+            }
+            "--messages" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value for --messages".to_string())?;
+                messages_path = Some(PathBuf::from(value));
+                index += 2;
+            }
+            flag if flag.starts_with("--messages=") => {
+                messages_path = Some(PathBuf::from(&flag[11..]));
+                index += 1;
+            }
             other if rest.is_empty() && other.starts_with('-') => {
                 return Err(format_unknown_option(other))
             }
@@ -312,13 +417,39 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         return Ok(CliAction::Version);
     }
 
-    let allowed_tools = normalize_allowed_tools(&allowed_tool_values)?;
+    let allowed_tools = apply_disallowed_tools(
+        normalize_allowed_tools(&allowed_tool_values)?,
+        &disallowed_tool_values,
+    )?;
+
+    // --messages is mutually exclusive with session/resume/system-prompt flags
+    if let Some(ref path) = messages_path {
+        if session_id_override.is_some() {
+            return Err("--messages is mutually exclusive with --session-id".to_string());
+        }
+        if system_prompt_override.is_some() {
+            return Err("--messages is mutually exclusive with --system-prompt (system prompt comes from the JSON file)".to_string());
+        }
+        if rest.first().map(String::as_str) == Some("--resume") {
+            return Err("--messages is mutually exclusive with --resume".to_string());
+        }
+        return Ok(CliAction::RunMessages {
+            messages_path: path.clone(),
+            model,
+            allowed_tools,
+            permission_mode,
+            mcp_config_path,
+        });
+    }
 
     if rest.is_empty() {
         return Ok(CliAction::Repl {
             model,
             allowed_tools,
             permission_mode,
+            system_prompt_override,
+            mcp_config_path,
+            session_id_override,
         });
     }
     if rest.first().map(String::as_str) == Some("--resume") {
@@ -352,6 +483,9 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 output_format,
                 allowed_tools,
                 permission_mode,
+                system_prompt_override,
+                mcp_config_path,
+                session_id_override,
             })
         }
         other if other.starts_with('/') => parse_direct_slash_cli_action(&rest),
@@ -361,6 +495,9 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             output_format,
             allowed_tools,
             permission_mode,
+            system_prompt_override,
+            mcp_config_path,
+            session_id_override,
         }),
     }
 }
@@ -562,6 +699,32 @@ fn resolve_model_alias(model: &str) -> &str {
 
 fn normalize_allowed_tools(values: &[String]) -> Result<Option<AllowedToolSet>, String> {
     current_tool_registry()?.normalize_allowed_tools(values)
+}
+
+fn apply_disallowed_tools(
+    allowed: Option<AllowedToolSet>,
+    disallowed_values: &[String],
+) -> Result<Option<AllowedToolSet>, String> {
+    if disallowed_values.is_empty() {
+        return Ok(allowed);
+    }
+    let registry = current_tool_registry()?;
+    let all_tools: AllowedToolSet = registry
+        .all_tool_names()
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    let base = allowed.unwrap_or_else(|| all_tools.clone());
+    let disallowed: BTreeSet<String> = disallowed_values
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim().to_string())
+        .collect();
+    let mut result: AllowedToolSet = base.difference(&disallowed).cloned().collect();
+    // MCP tools are not yet discovered at CLI parse time (MCP_TOOL_DEFS is None).
+    // Add wildcard so they pass through — MCP server filters by origin anyway.
+    result.insert("mcp__*".to_string());
+    Ok(Some(result))
 }
 
 fn current_tool_registry() -> Result<GlobalToolRegistry, String> {
@@ -1405,12 +1568,280 @@ fn run_resume_command(
     }
 }
 
+/// Parse a --messages JSON file and convert into Session messages + system prompt.
+///
+/// Expected JSON format:
+/// ```json
+/// {
+///   "system": "system prompt text",
+///   "messages": [
+///     {"role": "user", "content": "Hello"},
+///     {"role": "assistant", "content": "Hi there!"},
+///     {"role": "assistant", "content": [
+///       {"type": "tool_use", "id": "tc_001", "name": "gt_stock", "input": {"supplier": "AutoNorth"}}
+///     ]},
+///     {"role": "tool", "content": [
+///       {"type": "tool_result", "tool_use_id": "tc_001", "output": "...", "is_error": false}
+///     ]}
+///   ],
+///   "model": "google/gemini-3-flash-preview",
+///   "max_tokens": 8192
+/// }
+/// ```
+fn parse_messages_json(
+    path: &Path,
+) -> Result<(Vec<String>, Vec<ConversationMessage>, Option<String>, Option<u32>), Box<dyn std::error::Error>>
+{
+    let contents = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read --messages file {}: {e}", path.display()))?;
+    let root: serde_json::Value = serde_json::from_str(&contents)
+        .map_err(|e| format!("invalid JSON in --messages file: {e}"))?;
+    let obj = root
+        .as_object()
+        .ok_or("--messages JSON must be an object")?;
+
+    // Parse system prompt
+    let system_prompt = obj
+        .get("system")
+        .and_then(|v| v.as_str())
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default();
+
+    // Parse optional model override
+    let json_model = obj
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    // Parse optional max_tokens
+    let max_tokens = obj
+        .get("max_tokens")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+
+    // Parse messages array
+    let messages_arr = obj
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .ok_or("--messages JSON must have a \"messages\" array")?;
+
+    let mut messages = Vec::new();
+    for msg_val in messages_arr {
+        let msg_obj = msg_val
+            .as_object()
+            .ok_or("each message must be an object")?;
+        let role_str = msg_obj
+            .get("role")
+            .and_then(|v| v.as_str())
+            .ok_or("each message must have a \"role\" string")?;
+
+        let role = match role_str {
+            "user" => MessageRole::User,
+            "assistant" => MessageRole::Assistant,
+            "tool" => MessageRole::Tool,
+            "system" => MessageRole::System,
+            other => return Err(format!("unsupported message role: {other}").into()),
+        };
+
+        let content = msg_obj
+            .get("content")
+            .ok_or("each message must have \"content\"")?;
+
+        let blocks = if let Some(text) = content.as_str() {
+            // Simple text content
+            vec![ContentBlock::Text {
+                text: text.to_string(),
+            }]
+        } else if let Some(arr) = content.as_array() {
+            // Array of content blocks
+            let mut blocks = Vec::new();
+            for block_val in arr {
+                let block_obj = block_val
+                    .as_object()
+                    .ok_or("content block must be an object")?;
+                let block_type = block_obj
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("text");
+                match block_type {
+                    "text" => {
+                        let text = block_obj
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        blocks.push(ContentBlock::Text {
+                            text: text.to_string(),
+                        });
+                    }
+                    "tool_use" => {
+                        let id = block_obj
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let name = block_obj
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let input = block_obj
+                            .get("input")
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "{}".to_string());
+                        blocks.push(ContentBlock::ToolUse { id, name, input });
+                    }
+                    "tool_result" => {
+                        let tool_use_id = block_obj
+                            .get("tool_use_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let output = block_obj
+                            .get("output")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let is_error = block_obj
+                            .get("is_error")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let tool_name = block_obj
+                            .get("tool_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        blocks.push(ContentBlock::ToolResult {
+                            tool_use_id,
+                            tool_name,
+                            output,
+                            is_error,
+                        });
+                    }
+                    other => {
+                        return Err(
+                            format!("unsupported content block type: {other}").into()
+                        );
+                    }
+                }
+            }
+            blocks
+        } else {
+            return Err("message \"content\" must be a string or array".into());
+        };
+
+        messages.push(ConversationMessage {
+            role,
+            blocks,
+            usage: None,
+        });
+    }
+
+    Ok((system_prompt, messages, json_model, max_tokens))
+}
+
+/// Run in stateless --messages mode: read JSON, create ephemeral session, run turn with stream-json.
+fn run_messages(
+    messages_path: &Path,
+    cli_model: &str,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    mcp_config_path: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (system_prompt, history, json_model, _max_tokens) =
+        parse_messages_json(messages_path)?;
+
+    // Model priority: CLI flag > JSON file > default
+    let model = if cli_model != DEFAULT_MODEL {
+        cli_model.to_string()
+    } else {
+        json_model.unwrap_or_else(|| cli_model.to_string())
+    };
+
+    // Separate the last user message from historical messages.
+    // The last user message becomes the input for run_turn(),
+    // everything before it is pre-loaded into the session.
+    let (pre_messages, user_input) = split_last_user_message(history)?;
+
+    // Create ephemeral session with historical messages (no disk persistence)
+    let session = Session::from_messages(pre_messages);
+    let session_id = session.session_id.clone();
+
+    // Build runtime with stream-json mode forced on
+    let (feature_config, tool_registry) = build_runtime_plugin_state_with_mcp(mcp_config_path)?;
+    let mut runtime = ConversationRuntime::new_with_features(
+        session,
+        AnthropicRuntimeClient::new(
+            &session_id,
+            model,
+            true,
+            true,
+            allowed_tools.clone(),
+            tool_registry.clone(),
+            None,
+        )?,
+        CliToolExecutor::new(allowed_tools.clone(), true, tool_registry.clone()),
+        permission_policy(permission_mode, &feature_config, &tool_registry)
+            .map_err(std::io::Error::other)?,
+        system_prompt,
+        &feature_config,
+    );
+    runtime.api_client_mut().stream_json_mode = true;
+
+    let mut permission_prompter = CliPermissionPrompter::new(permission_mode);
+    runtime.run_turn(&user_input, Some(&mut permission_prompter))?;
+
+    // No session persistence — ephemeral mode
+    Ok(())
+}
+
+/// Split messages into (history, last_user_input).
+/// The last user message is extracted as the input for run_turn().
+/// If the last message is not a user message, all messages become history
+/// and an empty string is used as input (the API will continue from the last assistant message).
+fn split_last_user_message(
+    mut messages: Vec<ConversationMessage>,
+) -> Result<(Vec<ConversationMessage>, String), Box<dyn std::error::Error>> {
+    if messages.is_empty() {
+        return Err("--messages JSON has empty messages array".into());
+    }
+
+    // Check if last message is a user text message
+    let last_is_user_text = matches!(
+        messages.last(),
+        Some(ConversationMessage {
+            role: MessageRole::User,
+            ..
+        })
+    );
+
+    if last_is_user_text {
+        let last = messages.pop().unwrap();
+        let text = last
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok((messages, text))
+    } else {
+        // All messages are history, use empty input to trigger continuation
+        // This handles the case where session-manager re-sends after a tool result
+        Ok((messages, String::new()))
+    }
+}
+
 fn run_repl(
     model: String,
     allowed_tools: Option<AllowedToolSet>,
     permission_mode: PermissionMode,
+    system_prompt_override: Option<String>,
+    mcp_config_path: Option<PathBuf>,
+    session_id_override: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut cli = LiveCli::new(model, true, allowed_tools, permission_mode)?;
+    let mut cli = LiveCli::new(model, true, allowed_tools, permission_mode, system_prompt_override, mcp_config_path, session_id_override)?;
     let mut editor =
         input::LineEditor::new("> ", cli.repl_completion_candidates().unwrap_or_default());
     println!("{}", cli.startup_banner());
@@ -1540,11 +1971,22 @@ impl LiveCli {
         enable_tools: bool,
         allowed_tools: Option<AllowedToolSet>,
         permission_mode: PermissionMode,
+        system_prompt_override: Option<String>,
+        mcp_config_path: Option<PathBuf>,
+        session_id_override: Option<String>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let system_prompt = build_system_prompt()?;
-        let session_state = Session::new();
+        let system_prompt = if let Some(ref override_text) = system_prompt_override {
+            vec![override_text.clone()]
+        } else {
+            build_system_prompt()?
+        };
+        let session_state = if let Some(ref sid) = session_id_override {
+            Session::new_with_id(sid.clone())
+        } else {
+            Session::new()
+        };
         let session = create_managed_session_handle(&session_state.session_id)?;
-        let runtime = build_runtime(
+        let runtime = build_runtime_ext(
             session_state.with_persistence_path(session.path.clone()),
             &session.id,
             model.clone(),
@@ -1554,6 +1996,7 @@ impl LiveCli {
             allowed_tools.clone(),
             permission_mode,
             None,
+            mcp_config_path.as_deref(),
         )?;
         let cli = Self {
             model,
@@ -1632,8 +2075,22 @@ impl LiveCli {
         ),
         Box<dyn std::error::Error>,
     > {
+        self.prepare_turn_runtime_ext(emit_output, false)
+    }
+
+    fn prepare_turn_runtime_ext(
+        &self,
+        emit_output: bool,
+        stream_json_mode: bool,
+    ) -> Result<
+        (
+            ConversationRuntime<AnthropicRuntimeClient, CliToolExecutor>,
+            HookAbortMonitor,
+        ),
+        Box<dyn std::error::Error>,
+    > {
         let hook_abort_signal = runtime::HookAbortSignal::new();
-        let runtime = build_runtime(
+        let runtime = build_runtime_with_stream_json(
             self.runtime.session().clone(),
             &self.session.id,
             self.model.clone(),
@@ -1643,6 +2100,7 @@ impl LiveCli {
             self.allowed_tools.clone(),
             self.permission_mode,
             None,
+            stream_json_mode,
         )?
         .with_hook_abort_signal(hook_abort_signal.clone());
         let hook_abort_monitor = HookAbortMonitor::spawn(hook_abort_signal);
@@ -1699,7 +2157,19 @@ impl LiveCli {
         match output_format {
             CliOutputFormat::Text => self.run_turn(input),
             CliOutputFormat::Json => self.run_prompt_json(input),
+            CliOutputFormat::StreamJson => self.run_prompt_stream_json(input),
         }
+    }
+
+    fn run_prompt_stream_json(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime_ext(true, true)?;
+        let mut permission_prompter = CliPermissionPrompter::new(self.permission_mode);
+        let result = runtime.run_turn(input, Some(&mut permission_prompter));
+        hook_abort_monitor.stop();
+        self.runtime = runtime;
+        self.persist_session()?;
+        result?;
+        Ok(())
     }
 
     fn run_prompt_json(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -3272,12 +3742,28 @@ fn build_system_prompt() -> Result<Vec<String>, Box<dyn std::error::Error>> {
 
 fn build_runtime_plugin_state(
 ) -> Result<(runtime::RuntimeFeatureConfig, GlobalToolRegistry), Box<dyn std::error::Error>> {
+    build_runtime_plugin_state_with_mcp(None)
+}
+
+fn build_runtime_plugin_state_with_mcp(
+    mcp_config_path: Option<&Path>,
+) -> Result<(runtime::RuntimeFeatureConfig, GlobalToolRegistry), Box<dyn std::error::Error>> {
     let cwd = env::current_dir()?;
     let loader = ConfigLoader::default_for(&cwd);
     let runtime_config = loader.load()?;
     let plugin_manager = build_plugin_manager(&cwd, &loader, &runtime_config);
     let tool_registry = GlobalToolRegistry::with_plugin_tools(plugin_manager.aggregated_tools()?)?;
-    Ok((runtime_config.feature_config().clone(), tool_registry))
+    let mut feature_config = runtime_config.feature_config().clone();
+    if let Some(mcp_path) = mcp_config_path {
+        feature_config.merge_mcp_from_path(mcp_path)?;
+    }
+    // Initialize MCP tools from discovered servers
+    match tools::initialize_mcp(&feature_config) {
+        Ok(0) => {} // No MCP servers configured
+        Ok(n) => eprintln!("[mcp] Discovered {n} tools from MCP servers"),
+        Err(e) => eprintln!("[mcp] Warning: MCP init failed: {e}"),
+    }
+    Ok((feature_config, tool_registry))
 }
 
 fn build_plugin_manager(
@@ -3658,7 +4144,25 @@ fn build_runtime(
     progress_reporter: Option<InternalPromptProgressReporter>,
 ) -> Result<ConversationRuntime<AnthropicRuntimeClient, CliToolExecutor>, Box<dyn std::error::Error>>
 {
-    let (feature_config, tool_registry) = build_runtime_plugin_state()?;
+    build_runtime_ext(session, session_id, model, system_prompt, enable_tools, emit_output, allowed_tools, permission_mode, progress_reporter, None)
+}
+
+#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_ext(
+    session: Session,
+    session_id: &str,
+    model: String,
+    system_prompt: Vec<String>,
+    enable_tools: bool,
+    emit_output: bool,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    progress_reporter: Option<InternalPromptProgressReporter>,
+    mcp_config_path: Option<&Path>,
+) -> Result<ConversationRuntime<AnthropicRuntimeClient, CliToolExecutor>, Box<dyn std::error::Error>>
+{
+    let (feature_config, tool_registry) = build_runtime_plugin_state_with_mcp(mcp_config_path)?;
     let mut runtime = ConversationRuntime::new_with_features(
         session,
         AnthropicRuntimeClient::new(
@@ -3678,6 +4182,27 @@ fn build_runtime(
     );
     if emit_output {
         runtime = runtime.with_hook_progress_reporter(Box::new(CliHookProgressReporter));
+    }
+    Ok(runtime)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_with_stream_json(
+    session: Session,
+    session_id: &str,
+    model: String,
+    system_prompt: Vec<String>,
+    enable_tools: bool,
+    emit_output: bool,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    progress_reporter: Option<InternalPromptProgressReporter>,
+    stream_json_mode: bool,
+) -> Result<ConversationRuntime<AnthropicRuntimeClient, CliToolExecutor>, Box<dyn std::error::Error>>
+{
+    let mut runtime = build_runtime(session, session_id, model, system_prompt, enable_tools, emit_output, allowed_tools, permission_mode, progress_reporter)?;
+    if stream_json_mode {
+        runtime.api_client_mut().stream_json_mode = true;
     }
     Ok(runtime)
 }
@@ -3766,10 +4291,11 @@ impl runtime::PermissionPrompter for CliPermissionPrompter {
 
 struct AnthropicRuntimeClient {
     runtime: tokio::runtime::Runtime,
-    client: AnthropicClient,
+    client: ProviderClient,
     model: String,
     enable_tools: bool,
     emit_output: bool,
+    stream_json_mode: bool,
     allowed_tools: Option<AllowedToolSet>,
     tool_registry: GlobalToolRegistry,
     progress_reporter: Option<InternalPromptProgressReporter>,
@@ -3785,14 +4311,15 @@ impl AnthropicRuntimeClient {
         tool_registry: GlobalToolRegistry,
         progress_reporter: Option<InternalPromptProgressReporter>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let client = ProviderClient::from_model(&model)?
+            .with_prompt_cache(PromptCache::new(session_id));
         Ok(Self {
             runtime: tokio::runtime::Runtime::new()?,
-            client: AnthropicClient::from_auth(resolve_cli_auth_source()?)
-                .with_base_url(api::read_base_url())
-                .with_prompt_cache(PromptCache::new(session_id)),
+            client,
             model,
             enable_tools,
             emit_output,
+            stream_json_mode: false,
             allowed_tools,
             tool_registry,
             progress_reporter,
@@ -3847,6 +4374,8 @@ impl ApiClient for AnthropicRuntimeClient {
             let mut pending_tool: Option<(String, String, String)> = None;
             let mut saw_stop = false;
 
+            let stream_json = self.stream_json_mode;
+
             while let Some(event) = stream
                 .next_event()
                 .await
@@ -3873,7 +4402,12 @@ impl ApiClient for AnthropicRuntimeClient {
                                 if let Some(progress_reporter) = &self.progress_reporter {
                                     progress_reporter.mark_text_phase(&text);
                                 }
-                                if let Some(rendered) = markdown_stream.push(&renderer, &text) {
+                                if stream_json {
+                                    let ndjson = json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}});
+                                    writeln!(out, "{ndjson}")
+                                        .and_then(|()| out.flush())
+                                        .map_err(|error| RuntimeError::new(error.to_string()))?;
+                                } else if let Some(rendered) = markdown_stream.push(&renderer, &text) {
                                     write!(out, "{rendered}")
                                         .and_then(|()| out.flush())
                                         .map_err(|error| RuntimeError::new(error.to_string()))?;
@@ -3890,28 +4424,48 @@ impl ApiClient for AnthropicRuntimeClient {
                         | ContentBlockDelta::SignatureDelta { .. } => {}
                     },
                     ApiStreamEvent::ContentBlockStop(_) => {
-                        if let Some(rendered) = markdown_stream.flush(&renderer) {
-                            write!(out, "{rendered}")
-                                .and_then(|()| out.flush())
-                                .map_err(|error| RuntimeError::new(error.to_string()))?;
+                        if !stream_json {
+                            if let Some(rendered) = markdown_stream.flush(&renderer) {
+                                write!(out, "{rendered}")
+                                    .and_then(|()| out.flush())
+                                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                            }
                         }
                         if let Some((id, name, input)) = pending_tool.take() {
                             if let Some(progress_reporter) = &self.progress_reporter {
                                 progress_reporter.mark_tool_phase(&name, &input);
                             }
-                            // Display tool call now that input is fully accumulated
-                            writeln!(out, "\n{}", format_tool_call_start(&name, &input))
-                                .and_then(|()| out.flush())
-                                .map_err(|error| RuntimeError::new(error.to_string()))?;
+                            if stream_json {
+                                let ndjson = json!({"type": "content_block_start", "content_block": {"type": "tool_use", "id": id, "name": name, "input": input}});
+                                writeln!(out, "{ndjson}")
+                                    .and_then(|()| out.flush())
+                                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                            } else {
+                                writeln!(out, "\n{}", format_tool_call_start(&name, &input))
+                                    .and_then(|()| out.flush())
+                                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                            }
                             events.push(AssistantEvent::ToolUse { id, name, input });
                         }
                     }
                     ApiStreamEvent::MessageDelta(delta) => {
-                        events.push(AssistantEvent::Usage(delta.usage.token_usage()));
+                        let usage = delta.usage.token_usage();
+                        if stream_json {
+                            let ndjson = json!({"type": "message_delta", "usage": {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens}});
+                            writeln!(out, "{ndjson}")
+                                .and_then(|()| out.flush())
+                                .map_err(|error| RuntimeError::new(error.to_string()))?;
+                        }
+                        events.push(AssistantEvent::Usage(usage));
                     }
                     ApiStreamEvent::MessageStop(_) => {
                         saw_stop = true;
-                        if let Some(rendered) = markdown_stream.flush(&renderer) {
+                        if stream_json {
+                            let ndjson = json!({"type": "message_stop"});
+                            writeln!(out, "{ndjson}")
+                                .and_then(|()| out.flush())
+                                .map_err(|error| RuntimeError::new(error.to_string()))?;
+                        } else if let Some(rendered) = markdown_stream.flush(&renderer) {
                             write!(out, "{rendered}")
                                 .and_then(|()| out.flush())
                                 .map_err(|error| RuntimeError::new(error.to_string()))?;
@@ -4588,7 +5142,7 @@ fn response_to_events(
     Ok(events)
 }
 
-fn push_prompt_cache_record(client: &AnthropicClient, events: &mut Vec<AssistantEvent>) {
+fn push_prompt_cache_record(client: &ProviderClient, events: &mut Vec<AssistantEvent>) {
     if let Some(record) = client.take_last_prompt_cache_record() {
         if let Some(event) = prompt_cache_record_to_runtime_event(record) {
             events.push(AssistantEvent::PromptCache(event));
@@ -4636,7 +5190,13 @@ impl ToolExecutor for CliToolExecutor {
         if self
             .allowed_tools
             .as_ref()
-            .is_some_and(|allowed| !allowed.contains(tool_name))
+            .is_some_and(|allowed| {
+                !allowed.contains(tool_name)
+                    && !allowed.iter().any(|pattern| {
+                        pattern.ends_with('*')
+                            && tool_name.starts_with(&pattern[..pattern.len() - 1])
+                    })
+            })
         {
             return Err(ToolError::new(format!(
                 "tool `{tool_name}` is not enabled by the current --allowedTools setting"
@@ -4760,6 +5320,14 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(out, "  claw sandbox")?;
     writeln!(out, "      Show the current sandbox isolation snapshot")?;
+    writeln!(
+        out,
+        "  claw --messages PATH [--model MODEL] [--mcp-config PATH]"
+    )?;
+    writeln!(
+        out,
+        "      Stateless mode: read conversation from JSON, run turn, emit NDJSON"
+    )?;
     writeln!(out, "  claw dump-manifests")?;
     writeln!(out, "  claw bootstrap-plan")?;
     writeln!(out, "  claw agents")?;
@@ -4776,7 +5344,7 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(
         out,
-        "  --output-format FORMAT     Non-interactive output format: text or json"
+        "  --output-format FORMAT     Non-interactive output format: text, json, or stream-json"
     )?;
     writeln!(
         out,
@@ -4787,6 +5355,11 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
         "  --dangerously-skip-permissions  Skip all permission checks"
     )?;
     writeln!(out, "  --allowedTools TOOLS       Restrict enabled tools (repeatable; comma-separated aliases supported)")?;
+    writeln!(out, "  --disallowedTools TOOLS    Exclude tools from the enabled set (repeatable; comma-separated)")?;
+    writeln!(out, "  --system-prompt TEXT        Override the system prompt entirely")?;
+    writeln!(out, "  --mcp-config PATH          Load additional MCP servers from a JSON config file")?;
+    writeln!(out, "  --session-id ID            Create or resume a session with a specific ID")?;
+    writeln!(out, "  --messages PATH            Stateless mode: read system+messages from JSON, stream-json forced")?;
     writeln!(
         out,
         "  --version, -V              Print version and build information locally"
@@ -4944,6 +5517,9 @@ mod tests {
                 model: DEFAULT_MODEL.to_string(),
                 allowed_tools: None,
                 permission_mode: PermissionMode::DangerFullAccess,
+                system_prompt_override: None,
+                mcp_config_path: None,
+                session_id_override: None,
             }
         );
     }
@@ -4963,6 +5539,9 @@ mod tests {
                 output_format: CliOutputFormat::Text,
                 allowed_tools: None,
                 permission_mode: PermissionMode::DangerFullAccess,
+                system_prompt_override: None,
+                mcp_config_path: None,
+                session_id_override: None,
             }
         );
     }
@@ -4984,6 +5563,9 @@ mod tests {
                 output_format: CliOutputFormat::Json,
                 allowed_tools: None,
                 permission_mode: PermissionMode::DangerFullAccess,
+                system_prompt_override: None,
+                mcp_config_path: None,
+                session_id_override: None,
             }
         );
     }
@@ -5004,6 +5586,9 @@ mod tests {
                 output_format: CliOutputFormat::Text,
                 allowed_tools: None,
                 permission_mode: PermissionMode::DangerFullAccess,
+                system_prompt_override: None,
+                mcp_config_path: None,
+                session_id_override: None,
             }
         );
     }
@@ -5037,6 +5622,9 @@ mod tests {
                 model: DEFAULT_MODEL.to_string(),
                 allowed_tools: None,
                 permission_mode: PermissionMode::ReadOnly,
+                system_prompt_override: None,
+                mcp_config_path: None,
+                session_id_override: None,
             }
         );
     }
@@ -5059,6 +5647,9 @@ mod tests {
                         .collect()
                 ),
                 permission_mode: PermissionMode::DangerFullAccess,
+                system_prompt_override: None,
+                mcp_config_path: None,
+                session_id_override: None,
             }
         );
     }
@@ -5160,6 +5751,9 @@ mod tests {
                 output_format: CliOutputFormat::Text,
                 allowed_tools: None,
                 permission_mode: PermissionMode::DangerFullAccess,
+                system_prompt_override: None,
+                mcp_config_path: None,
+                session_id_override: None,
             }
         );
     }
@@ -5422,6 +6016,9 @@ mod tests {
                 true,
                 None,
                 PermissionMode::DangerFullAccess,
+                None,
+                None,
+                None,
             )
             .expect("cli should initialize")
             .startup_banner()

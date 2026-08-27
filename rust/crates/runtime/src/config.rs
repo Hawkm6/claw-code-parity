@@ -398,6 +398,22 @@ impl RuntimeFeatureConfig {
     pub fn sandbox(&self) -> &SandboxConfig {
         &self.sandbox
     }
+
+    pub fn merge_mcp_from_path(&mut self, path: &Path) -> Result<(), ConfigError> {
+        let content = fs::read_to_string(path).map_err(ConfigError::Io)?;
+        let parsed = JsonValue::parse(&content).map_err(|error| {
+            ConfigError::Parse(format!("{}: {error}", path.display()))
+        })?;
+        let root = parsed.as_object().ok_or_else(|| {
+            ConfigError::Parse(format!("{}: expected JSON object", path.display()))
+        })?;
+        merge_mcp_servers(
+            &mut self.mcp.servers,
+            ConfigSource::Local,
+            root,
+            path,
+        )
+    }
 }
 
 impl RuntimePluginConfig {

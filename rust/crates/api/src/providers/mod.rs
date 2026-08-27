@@ -166,16 +166,15 @@ pub fn detect_provider_kind(model: &str) -> ProviderKind {
     if let Some(metadata) = metadata_for_model(model) {
         return metadata.provider;
     }
-    if anthropic::has_auth_from_env_or_saved().unwrap_or(false) {
-        return ProviderKind::Anthropic;
-    }
+    // Unknown models → OpenAI-compatible provider (works with OpenRouter)
     if openai_compat::has_api_key("OPENAI_API_KEY") {
         return ProviderKind::OpenAi;
     }
     if openai_compat::has_api_key("XAI_API_KEY") {
         return ProviderKind::Xai;
     }
-    ProviderKind::Anthropic
+    // Default to OpenAi (never fallback to Anthropic for unknown models)
+    ProviderKind::OpenAi
 }
 
 #[must_use]
@@ -183,6 +182,10 @@ pub fn max_tokens_for_model(model: &str) -> u32 {
     let canonical = resolve_model_alias(model);
     if canonical.contains("opus") {
         32_000
+    } else if canonical.contains("haiku") {
+        8_192
+    } else if canonical.contains("sonnet") {
+        16_000
     } else {
         64_000
     }

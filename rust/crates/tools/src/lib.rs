@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use api::{
@@ -13,11 +14,107 @@ use reqwest::blocking::Client;
 use runtime::{
     edit_file, execute_bash, glob_search, grep_search, load_system_prompt, read_file, write_file,
     ApiClient, ApiRequest, AssistantEvent, BashCommandInput, ContentBlock, ConversationMessage,
-    ConversationRuntime, GrepSearchInput, MessageRole, PermissionMode, PermissionPolicy,
-    PromptCacheEvent, RuntimeError, Session, ToolError, ToolExecutor,
+    ConversationRuntime, GrepSearchInput, McpServerManager, MessageRole, PermissionMode,
+    PermissionPolicy, PromptCacheEvent, RuntimeError, RuntimeFeatureConfig, Session, ToolError,
+    ToolExecutor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+// ══════════════════════════════════════
+// MCP NATIVE SUPPORT — global statics
+// ══════════════════════════════════════
+
+/// Holds the tokio runtime + McpServerManager for sync→async bridge
+struct McpExecutor {
+    runtime: tokio::runtime::Runtime,
+    manager: Mutex<McpServerManager>,
+}
+
+/// Global MCP executor (initialized once from main.rs)
+static MCP_EXECUTOR: OnceLock<McpExecutor> = OnceLock::new();
+
+/// Global MCP tool definitions (discovered at startup)
+static MCP_TOOL_DEFS: OnceLock<Vec<(String, String, Value)>> = OnceLock::new();
+// Each entry: (qualified_name, description, input_schema)
+
+/// Initialize MCP from feature config. Called once from main.rs.
+/// Discovers tools from all configured MCP servers.
+pub fn initialize_mcp(feature_config: &RuntimeFeatureConfig) -> Result<usize, String> {
+    let servers = feature_config.mcp().servers();
+    if servers.is_empty() {
+        return Ok(0);
+    }
+
+    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("tokio init: {e}"))?;
+    let mut manager = McpServerManager::from_servers(servers);
+
+    // Discover tools (async)
+    let tools = rt.block_on(manager.discover_tools()).map_err(|e| format!("MCP discover: {e}"))?;
+
+    let mut defs = Vec::new();
+    for tool in &tools {
+        let schema = tool.tool.input_schema.clone().unwrap_or_else(|| {
+            serde_json::to_value(json!({"type": "object", "properties": {}})).unwrap()
+        });
+        let desc = tool.tool.description.clone().unwrap_or_default();
+        defs.push((tool.qualified_name.clone(), desc, schema));
+    }
+
+    let tool_count = defs.len();
+    MCP_TOOL_DEFS.set(defs).map_err(|_| "MCP_TOOL_DEFS already set".to_string())?;
+    MCP_EXECUTOR
+        .set(McpExecutor {
+            runtime: rt,
+            manager: Mutex::new(manager),
+        })
+        .map_err(|_| "MCP_EXECUTOR already set".to_string())?;
+
+    Ok(tool_count)
+}
+
+/// Execute an MCP tool by qualified name (e.g. "mcp__amelia-mcp__gt_query")
+fn execute_mcp_tool(name: &str, input: &Value) -> Result<String, String> {
+    let executor = MCP_EXECUTOR
+        .get()
+        .ok_or_else(|| format!("MCP not initialized, cannot call {name}"))?;
+    let args = Some(input.clone());
+    let mut mgr = executor
+        .manager
+        .lock()
+        .map_err(|e| format!("MCP lock: {e}"))?;
+    let response = executor
+        .runtime
+        .block_on(mgr.call_tool(name, args))
+        .map_err(|e| format!("MCP call error: {e}"))?;
+
+    // Extract text from result content blocks
+    let mut output = String::new();
+    if let Some(result) = response.result {
+        for block in &result.content {
+            if let Some(text) = block.data.get("text") {
+                if let Some(s) = text.as_str() {
+                    output.push_str(s);
+                } else {
+                    output.push_str(&text.to_string());
+                }
+            }
+        }
+        if output.is_empty() {
+            if let Some(structured) = &result.structured_content {
+                output = serde_json::to_string(structured).unwrap_or_default();
+            }
+        }
+        if result.is_error == Some(true) {
+            return Err(if output.is_empty() {
+                "MCP tool returned error".to_string()
+            } else {
+                output
+            });
+        }
+    }
+    Ok(output)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolManifestEntry {
@@ -145,6 +242,25 @@ impl GlobalToolRegistry {
     }
 
     #[must_use]
+    pub fn all_tool_names(&self) -> Vec<String> {
+        let builtin_names = mvp_tool_specs()
+            .into_iter()
+            .map(|spec| spec.name.to_string());
+        let plugin_names = self
+            .plugin_tools
+            .iter()
+            .map(|tool| tool.definition().name.clone());
+        let mcp_names = MCP_TOOL_DEFS
+            .get()
+            .map(|defs| defs.iter().map(|(name, _, _)| name.clone()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        builtin_names
+            .chain(plugin_names)
+            .chain(mcp_names)
+            .collect()
+    }
+
+    #[must_use]
     pub fn definitions(&self, allowed_tools: Option<&BTreeSet<String>>) -> Vec<ToolDefinition> {
         let builtin = mvp_tool_specs()
             .into_iter()
@@ -166,7 +282,27 @@ impl GlobalToolRegistry {
                 description: tool.definition().description.clone(),
                 input_schema: tool.definition().input_schema.clone(),
             });
-        builtin.chain(plugin).collect()
+        // MCP tools — support wildcard matching (e.g. "mcp__amelia-mcp__*")
+        let mcp = MCP_TOOL_DEFS
+            .get()
+            .map(|defs| {
+                defs.iter()
+                    .filter(|(name, _, _)| {
+                        allowed_tools.is_none_or(|allowed| {
+                            allowed.contains(name.as_str()) || allowed.iter().any(|pattern| {
+                                pattern.ends_with('*') && name.starts_with(&pattern[..pattern.len() - 1])
+                            })
+                        })
+                    })
+                    .map(|(name, desc, schema)| ToolDefinition {
+                        name: name.clone(),
+                        description: Some(desc.clone()),
+                        input_schema: schema.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        builtin.chain(plugin).chain(mcp).collect()
     }
 
     pub fn permission_specs(
@@ -195,6 +331,10 @@ impl GlobalToolRegistry {
     pub fn execute(&self, name: &str, input: &Value) -> Result<String, String> {
         if mvp_tool_specs().iter().any(|spec| spec.name == name) {
             return execute_tool(name, input);
+        }
+        // MCP tools: qualified names like mcp__server__tool
+        if name.starts_with("mcp__") && MCP_EXECUTOR.get().is_some() {
+            return execute_mcp_tool(name, input);
         }
         self.plugin_tools
             .iter()
@@ -496,7 +636,8 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                 "properties": {
                     "setting": { "type": "string" },
                     "value": {
-                        "type": ["string", "boolean", "number"]
+                        "type": "string",
+                        "description": "The value to set (string, boolean, or number as string)"
                     }
                 },
                 "required": ["setting"],
@@ -2099,7 +2240,20 @@ fn final_assistant_text(summary: &runtime::TurnSummary) -> String {
 
 #[allow(clippy::needless_pass_by_value)]
 fn execute_tool_search(input: ToolSearchInput) -> ToolSearchOutput {
-    let deferred = deferred_tool_specs();
+    let mut deferred = deferred_tool_specs();
+
+    // Add MCP tools to searchable set
+    if let Some(mcp_defs) = MCP_TOOL_DEFS.get() {
+        for (name, desc, schema) in mcp_defs {
+            deferred.push(ToolSpec {
+                name: Box::leak(name.clone().into_boxed_str()),
+                description: Box::leak(desc.clone().into_boxed_str()),
+                input_schema: schema.clone(),
+                required_permission: PermissionMode::Allow,
+            });
+        }
+    }
+
     let max_results = input.max_results.unwrap_or(5).max(1);
     let query = input.query.trim().to_string();
     let normalized_query = normalize_tool_search_query(&query);
@@ -2110,7 +2264,7 @@ fn execute_tool_search(input: ToolSearchInput) -> ToolSearchOutput {
         query,
         normalized_query,
         total_deferred_tools: deferred.len(),
-        pending_mcp_servers: None,
+        pending_mcp_servers: None, // No longer pending — tools are discovered
     }
 }
 
